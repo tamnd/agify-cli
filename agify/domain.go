@@ -24,21 +24,25 @@ func init() { kit.Register(Domain{}) }
 // built by the factory Register hands kit.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, the hostnames a pasted link is matched against,
+// and the identity reused for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "agify",
-		Hosts:  []string{"api.agify.io", "agify.io"},
+		Hosts:  []string{"api.agify.io", "api.genderize.io", "api.nationalize.io"},
 		Identity: kit.Identity{
 			Binary: "agify",
-			Short:  "Predict age from a first name.",
-			Long: `agify predicts the age of a person based on their first name.
+			Short:  "Predict age, gender, and nationality from a first name.",
+			Long: `agify predicts demographic attributes of a person based on their first name.
 
-It calls the free Agify.io API (no key required) and prints a JSON record with
-the predicted age, the sample count, and the name. Pass --country to narrow the
-prediction to a specific country (ISO alpha-2 code). Use the batch sub-command
-to predict up to 10 names in one request.`,
+It calls the free Agify.io family of APIs (no key required):
+  age         — predicted age and sample count
+  gender      — predicted gender and probability
+  nationality — ranked list of country probabilities
+
+Pass --country to narrow age or gender predictions to a specific country
+(ISO 3166-1 alpha-2 code). Use the batch sub-commands to predict up to
+10 names in one request.`,
 			Site: "agify.io",
 			Repo: "https://github.com/tamnd/agify-cli",
 		},
@@ -50,23 +54,50 @@ func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
 	kit.Handle(app, kit.OpMeta{
-		Name:     "predict",
+		Name:     "age",
 		Group:    "read",
 		Single:   true,
 		Summary:  "Predict age for a first name",
 		URIType:  "name",
 		Resolver: true,
 		Args:     []kit.Arg{{Name: "name", Help: "first name to look up"}},
-	}, predictAge)
+	}, ageOp)
 
 	kit.Handle(app, kit.OpMeta{
-		Name:    "batch",
+		Name:    "gender",
+		Group:   "read",
+		Single:  true,
+		Summary: "Predict gender for a first name",
+		URIType: "name",
+		Args:    []kit.Arg{{Name: "name", Help: "first name to look up"}},
+	}, genderOp)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "nationality",
+		Group:   "read",
+		Single:  true,
+		Summary: "Predict nationality for a first name",
+		URIType: "name",
+		Args:    []kit.Arg{{Name: "name", Help: "first name to look up"}},
+	}, nationalityOp)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "batch-age",
 		Group:   "read",
 		List:    true,
 		Summary: "Predict age for multiple names",
 		URIType: "name",
 		Args:    []kit.Arg{{Name: "names", Help: "first names to look up", Variadic: true}},
-	}, batchAge)
+	}, batchAgeOp)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "batch-gender",
+		Group:   "read",
+		List:    true,
+		Summary: "Predict gender for multiple names",
+		URIType: "name",
+		Args:    []kit.Arg{{Name: "names", Help: "first names to look up", Variadic: true}},
+	}, batchGenderOp)
 }
 
 // newClient builds the client from the host-resolved config.
@@ -89,13 +120,30 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 
 // --- inputs ---
 
-type predictInput struct {
+type ageInput struct {
 	Name    string  `kit:"arg"  help:"first name to look up"`
 	Country string  `kit:"flag" help:"ISO alpha-2 country code (e.g. US)"`
 	Client  *Client `kit:"inject"`
 }
 
-type batchInput struct {
+type genderInput struct {
+	Name    string  `kit:"arg"  help:"first name to look up"`
+	Country string  `kit:"flag" help:"ISO alpha-2 country code (e.g. US)"`
+	Client  *Client `kit:"inject"`
+}
+
+type nationalityInput struct {
+	Name   string  `kit:"arg"  help:"first name to look up"`
+	Client *Client `kit:"inject"`
+}
+
+type batchAgeInput struct {
+	Names   []string `kit:"arg"  help:"first names to look up"`
+	Country string   `kit:"flag" help:"ISO alpha-2 country code (e.g. US)"`
+	Client  *Client  `kit:"inject"`
+}
+
+type batchGenderInput struct {
 	Names   []string `kit:"arg"  help:"first names to look up"`
 	Country string   `kit:"flag" help:"ISO alpha-2 country code (e.g. US)"`
 	Client  *Client  `kit:"inject"`
@@ -103,21 +151,50 @@ type batchInput struct {
 
 // --- handlers ---
 
-func predictAge(ctx context.Context, in predictInput, emit func(*Prediction) error) error {
-	p, err := in.Client.Predict(ctx, in.Name, in.Country)
+func ageOp(ctx context.Context, in ageInput, emit func(*AgeResult) error) error {
+	r, err := in.Client.PredictAge(ctx, in.Name, in.Country)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	return emit(p)
+	return emit(r)
 }
 
-func batchAge(ctx context.Context, in batchInput, emit func(*Prediction) error) error {
-	ps, err := in.Client.Batch(ctx, in.Names, in.Country)
+func genderOp(ctx context.Context, in genderInput, emit func(*GenderResult) error) error {
+	r, err := in.Client.PredictGender(ctx, in.Name, in.Country)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	for i := range ps {
-		if err := emit(&ps[i]); err != nil {
+	return emit(r)
+}
+
+func nationalityOp(ctx context.Context, in nationalityInput, emit func(*NationalityResult) error) error {
+	r, err := in.Client.PredictNationality(ctx, in.Name)
+	if err != nil {
+		return err
+	}
+	return emit(r)
+}
+
+func batchAgeOp(ctx context.Context, in batchAgeInput, emit func(*AgeResult) error) error {
+	rs, err := in.Client.BatchAge(ctx, in.Names, in.Country)
+	if err != nil {
+		return err
+	}
+	for i := range rs {
+		if err := emit(&rs[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func batchGenderOp(ctx context.Context, in batchGenderInput, emit func(*GenderResult) error) error {
+	rs, err := in.Client.BatchGender(ctx, in.Names, in.Country)
+	if err != nil {
+		return err
+	}
+	for i := range rs {
+		if err := emit(&rs[i]); err != nil {
 			return err
 		}
 	}
@@ -160,8 +237,4 @@ func namePart(input string) string {
 		}
 	}
 	return strings.Trim(input, "/")
-}
-
-func mapErr(err error) error {
-	return err
 }
