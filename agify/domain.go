@@ -14,14 +14,10 @@ import (
 //
 //	import _ "github.com/tamnd/agify-cli/agify"
 //
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// agify:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone agify binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
+// The init below registers it; the host then dereferences agify:// URIs by
+// routing to the operations Register installs. The same Domain also builds the
+// standalone agify binary (see cli.NewApp), so the binary and a host share one
+// source of truth.
 func init() { kit.Register(Domain{}) }
 
 // Domain is the agify driver. It carries no state; the per-run client is
@@ -33,45 +29,49 @@ type Domain struct{}
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "agify",
-		Hosts:  []string{Host},
+		Hosts:  []string{"api.agify.io", "agify.io"},
 		Identity: kit.Identity{
 			Binary: "agify",
-			Short:  "A command line for agify.",
-			Long: `A command line for agify.
+			Short:  "Predict age from a first name.",
+			Long: `agify predicts the age of a person based on their first name.
 
-agify reads public agify data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
-			Site: Host,
+It calls the free Agify.io API (no key required) and prints a JSON record with
+the predicted age, the sample count, and the name. Pass --country to narrow the
+prediction to a specific country (ISO alpha-2 code). Use the batch sub-command
+to predict up to 10 names in one request.`,
+			Site: "agify.io",
 			Repo: "https://github.com/tamnd/agify-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `agify page` and
-	// `ant get agify://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:     "predict",
+		Group:    "read",
+		Single:   true,
+		Summary:  "Predict age for a first name",
+		URIType:  "name",
+		Resolver: true,
+		Args:     []kit.Arg{{Name: "name", Help: "first name to look up"}},
+	}, predictAge)
 
-	// List op: members of a page, the home of `agify links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// agify://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "batch",
+		Group:   "read",
+		List:    true,
+		Summary: "Predict age for multiple names",
+		URIType: "name",
+		Args:    []kit.Arg{{Name: "names", Help: "first names to look up", Variadic: true}},
+	}, batchAge)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,92 +82,86 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClient(c), nil
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Client *Client `kit:"inject"`
+type predictInput struct {
+	Name    string  `kit:"arg"  help:"first name to look up"`
+	Country string  `kit:"flag" help:"ISO alpha-2 country code (e.g. US)"`
+	Client  *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
-	Client *Client `kit:"inject"`
+type batchInput struct {
+	Names   []string `kit:"arg"  help:"first names to look up"`
+	Country string   `kit:"flag" help:"ISO alpha-2 country code (e.g. US)"`
+	Client  *Client  `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func predictAge(ctx context.Context, in predictInput, emit func(*Prediction) error) error {
+	p, err := in.Client.Predict(ctx, in.Name, in.Country)
 	if err != nil {
 		return mapErr(err)
 	}
 	return emit(p)
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+func batchAge(ctx context.Context, in batchInput, emit func(*Prediction) error) error {
+	ps, err := in.Client.Batch(ctx, in.Names, in.Country)
 	if err != nil {
 		return mapErr(err)
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for i := range ps {
+		if err := emit(&ps[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
+// --- Resolver ---
 
-// Classify turns any accepted input — a bare path or a full agify.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
+// Classify turns any accepted input into the canonical (type, id).
 func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
+	id = namePart(input)
 	if id == "" {
 		return "", "", errs.Usage("unrecognized agify reference: %q", input)
 	}
-	return "page", id, nil
+	return "name", id, nil
 }
 
 // Locate is the inverse: the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	if uriType != "name" {
 		return "", errs.Usage("agify has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	return "https://api.agify.io?name=" + url.QueryEscape(id), nil
 }
 
 // --- helpers ---
 
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
+// namePart extracts the first name from any accepted input: a bare name, a
+// full api.agify.io URL, or an agify://name/<name> URI.
+func namePart(input string) string {
 	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+	if u, err := url.Parse(input); err == nil {
+		switch u.Scheme {
+		case "http", "https":
+			if n := u.Query().Get("name"); n != "" {
+				return n
+			}
+		case "agify":
+			return strings.Trim(u.Path, "/")
+		}
 	}
 	return strings.Trim(input, "/")
 }
 
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
 func mapErr(err error) error {
 	return err
 }
